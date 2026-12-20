@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://v3.wails.io/schemas/wails.v3.json
+version: 3
+project:
+  name: mefrp-gr-client
+  product_name: MeFrp-GR-Client
+  identifier: top.guoran.mefrp-gr-client
+  version: 2.0.0
+  company: Guoran_11
+  description: ME Frp 5.0 原生桌面客户端
+  binary_name: MeFrp-GR-Client
+  icon: build/appicon.png
+frontend:
+  disabled: true
+build:
+  output: bin

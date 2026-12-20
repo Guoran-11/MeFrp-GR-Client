@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MEFrp WebUI 诊断工具</title>
+    <link href="vendor/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            padding: 2rem;
+            background-color: #f5f5f5;
+        }
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+        }
+        .card {
+            background: white;
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin-bottom: 1rem;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        .card h3 {
+            margin-top: 0;
+            color: #333;
+            border-bottom: 2px solid #667eea;
+            padding-bottom: 0.5rem;
+        }
+        .test-item {
+            padding: 1rem;
+            margin-bottom: 0.5rem;
+            background: #f8f9fa;
+            border-radius: 4px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .status-icon {
+            font-size: 1.5rem;
+        }
+        .status-icon.success { color: #10b981; }
+        .status-icon.error { color: #ef4444; }
+        .status-icon.pending { color: #f59e0b; }
+        
+        .log-area {
+            background: #1e1e1e;
+            color: #d4d4d4;
+            padding: 1rem;
+            border-radius: 4px;
+            font-family: 'Consolas', monospace;
+            font-size: 0.9rem;
+            max-height: 400px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            word-break: break-all;
+        }
+        .log-entry { margin-bottom: 0.5rem; }
+        .log-entry.success { color: #10b981; }
+        .log-entry.error { color: #ef4444; }
+        .log-entry.info { color: #3b82f6; }
+        .log-entry.warning { color: #f59e0b; }
+        
+        button {
+            padding: 0.5rem 1rem;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: 500;
+        }
+        button.primary {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+        }
+        button.primary:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.4);
+        }
+        button.secondary {
+            background: #e2e8f0;
+            color: #333;
+        }
+        button.secondary:hover {
+            background: #cbd5e1;
+        }
+        
+        .form-group {
+            margin-bottom: 1rem;
+        }
+        .form-group label {
+            display: block;
+            margin-bottom: 0.5rem;
+            font-weight: 500;
+        }
+        .form-control {
+            width: 100%;
+            padding: 0.5rem;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            font-size: 1rem;
+        }
+        
+        pre {
+            background: #f8f9fa;
+            padding: 1rem;
+            border-radius: 4px;
+            overflow-x: auto;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1 style="text-align: center; color: #667eea; margin-bottom: 2rem;">🔧 MEFrp WebUI 诊断工具</h1>
+        
+        <!-- 登录状态 -->
+        <div class="card">
+            <h3>1️⃣ 登录状态</h3>
+            <div class="form-group">
+                <label>访问 Token</label>
+                <input type="password" class="form-control" id="testToken" placeholder="输入您的 MEFrp Token">
+                <small style="color: #666;">Token 不会显示，输入后直接使用</small>
+            </div>
+            <button class="primary" onclick="testLogin()">测试 Token 登录</button>
+            <div id="loginResult" style="margin-top: 1rem;"></div>
+        </div>
+        
+        <!-- API 测试 -->
+        <div class="card">
+            <h3>2️⃣ API 连接测试</h3>
+            <div class="test-item">
+                <span>✅ 服务状态</span>
+                <span class="status-icon pending" id="serviceStatus">⏳ 检测中...</span>
+            </div>
+            <div class="test-item">
+                <span>🔐 Token 验证</span>
+                <span class="status-icon pending" id="tokenStatus">⏳ 待测试</span>
+            </div>
+            <div class="test-item">
+                <span>📋 获取用户信息</span>
+                <span class="status-icon pending" id="userInfoStatus">⏳ 待测试</span>
+            </div>
+            <div class="test-item">
+                <span>🛤️ 获取隧道列表</span>
+                <span class="status-icon pending" id="tunnelsStatus">⏳ 待测试</span>
+            </div>
+            <div class="test-item">
+                <span>🖥️ 获取节点列表</span>
+                <span class="status-icon pending" id="nodesStatus">⏳ 待测试</span>
+            </div>
+            <div class="test-item">
+                <span>📊 创建隧道数据</span>
+                <span class="status-icon pending" id="createDataStatus">⏳ 待测试</span>
+            </div>
+            <button class="secondary" onclick="runAllTests()" style="margin-top: 1rem;">🚀 运行全部测试</button>
+        </div>
+        
+        <!-- 日志输出 -->
+        <div class="card">
+            <h3>📝 测试日志</h3>
+            <button class="secondary" onclick="clearLog()" style="float: right; margin-bottom: 0.5rem;">清除日志</button>
+            <div class="log-area" id="logArea">等待测试...</div>
+        </div>
+        
+        <!-- 详细响应 -->
+        <div class="card">
+            <h3>📄 API 响应详情</h3>
+            <pre id="responseDetails">等待 API 调用...</pre>
+        </div>
+        
+        <!-- 常见问题 -->
+        <div class="card">
+            <h3>❓ 常见问题</h3>
+            <div>
+                <h4>1. Token 登录失败</h4>
+                <p>可能原因：</p>
+                <ul>
+                    <li>Token 已过期或无效</li>
+                    <li>Token 格式不正确</li>
+                    <li>网络连接问题</li>
+                </ul>
+                <p><strong>解决方案：</strong>在 www.mefrp.com 重新获取 Token</p>
+            </div>
+            <hr>
+            <div>
+                <h4>2. 隧道列表为空</h4>
+                <p>可能原因：</p>
+                <ul>
+                    <li>当前账户没有创建任何隧道</li>
+                    <li>MEFrp 客户端未连接</li>
+                    <li>API 返回格式变化</li>
+                </ul>
+                <p><strong>解决方案：</strong>在官网创建隧道，或检查客户端连接状态</p>
+            </div>
+            <hr>
+            <div>
+                <h4>3. 节点列表为空</h4>
+                <p>可能原因：</p>
+                <ul>
+                    <li>用户组没有分配节点</li>
+                    <li>所有节点都已禁用</li>
+                    <li>网络问题导致获取失败</li>
+                </ul>
+                <p><strong>解决方案：</strong>联系 MEFrp 客服分配节点</p>
+            </div>
+        </div>
+        
+        <!-- 操作指南 -->
+        <div class="card">
+            <h3>📖 操作指南</h3>
+            <ol>
+                <li><strong>输入 Token</strong>：在上面的输入框中输入您的 MEFrp Token</li>
+                <li><strong>测试登录</strong>：点击"测试 Token 登录"验证 Token 是否有效</li>
+                <li><strong>运行测试</strong>：点击"运行全部测试"检查所有 API 功能</li>
+                <li><strong>查看日志</strong>：在日志区域查看详细的测试结果</li>
+                <li><strong>诊断问题</strong>：根据失败信息对照常见问题解决方案</li>
+            </ol>
+        </div>
+    </div>
+    
+    <script>
+        // 日志功能
+        function addLog(message, type = 'info') {
+            const logArea = document.getElementById('logArea');
+            const timestamp = new Date().toLocaleTimeString();
+            const entry = document.createElement('div');
+            entry.className = `log-entry ${type}`;
+            entry.textContent = `[${timestamp}] ${message}`;
+            logArea.appendChild(entry);
+            logArea.scrollTop = logArea.scrollHeight;
+        }
+        
+        function clearLog() {
+            document.getElementById('logArea').innerHTML = '日志已清除...\n';
+        }
+        
+        // API 调用
+        async function apiCall(method, url, body = null) {
+            const options = {
+                method: method,
+                headers: { 'Content-Type': 'application/json' }
+            };
+            if (body) options.body = JSON.stringify(body);
+            
+            try {
+                const resp = await fetch(url, options);
+                const data = await resp.json();
+                return { success: true, status: resp.status, data: data };
+            } catch (err) {
+                return { success: false, error: err.message };
+            }
+        }
+        
+        // 测试登录
+        async function testLogin() {
+            const token = document.getElementById('testToken').value;
+            if (!token) {
+                alert('请先输入 Token');
+                return;
+            }
+            
+            const resultDiv = document.getElementById('loginResult');
+            resultDiv.innerHTML = '<p>正在测试 Token 登录...</p>';
+            
+            addLog('开始测试 Token 登录...', 'info');
+            
+            const result = await apiCall('POST', '/api/token_login', { token: token });
+            
+            if (result.success && !result.data.error) {
+                resultDiv.innerHTML = `
+                    <div style="color: #10b981; padding: 1rem; background: #d1fae5; border-radius: 4px;">
+                        <strong>✅ 登录成功！</strong>
+                        <p>用户信息：${JSON.stringify(result.data.data || result.data, null, 2)}</p>
+                    </div>
+                `;
+                addLog('Token 登录成功！', 'success');
+            } else {
+                resultDiv.innerHTML = `
+                    <div style="color: #ef4444; padding: 1rem; background: #fee2e2; border-radius: 4px;">
+                        <strong>❌ 登录失败！</strong>
+                        <p>错误：${result.data?.error || result.error}</p>
+                    </div>
+                `;
+                addLog(`Token 登录失败: ${result.data?.error || result.error}`, 'error');
+            }
+            
+            document.getElementById('responseDetails').textContent = JSON.stringify(result, null, 2);
+        }
+        
+        // 运行所有测试
+        async function runAllTests() {
+            const token = document.getElementById('testToken').value;
+            
+            // 更新状态
+            document.getElementById('serviceStatus').textContent = '⏳ 检测中...';
+            document.getElementById('serviceStatus').className = 'status-icon pending';
+            
+            addLog('=== 开始运行所有测试 ===', 'info');
+            
+            // 测试 1：服务状态
+            addLog('测试 1: 检查服务状态...', 'info');
+            const serviceResult = await apiCall('GET', '/api/user_info');
+            if (serviceResult.success) {
+                document.getElementById('serviceStatus').textContent = '✅ 正常';
+                document.getElementById('serviceStatus').className = 'status-icon success';
+                addLog('✅ 服务状态正常', 'success');
+            } else {
+                document.getElementById('serviceStatus').textContent = '❌ 失败';
+                document.getElementById('serviceStatus').className = 'status-icon error';
+                addLog(`❌ 服务状态失败: ${serviceResult.error}`, 'error');
+            }
+            
+            // 测试 2: Token 验证
+            if (token) {
+                addLog('测试 2: 验证 Token...', 'info');
+                const tokenResult = await apiCall('POST', '/api/token_login', { token: token });
+                if (tokenResult.success && !tokenResult.data.error) {
+                    document.getElementById('tokenStatus').textContent = '✅ 有效';
+                    document.getElementById('tokenStatus').className = 'status-icon success';
+                    addLog('✅ Token 验证通过', 'success');
+                } else {
+                    document.getElementById('tokenStatus').textContent = '❌ 无效';
+                    document.getElementById('tokenStatus').className = 'status-icon error';
+                    addLog(`❌ Token 验证失败: ${tokenResult.data?.error}`, 'error');
+                }
+            } else {
+                document.getElementById('tokenStatus').textContent = '⚠️ 未输入';
+                document.getElementById('tokenStatus').className = 'status-icon pending';
+                addLog('⚠️ 未输入 Token，跳过验证', 'warning');
+            }
+            
+            // 测试 3: 获取用户信息
+            addLog('测试 3: 获取用户信息...', 'info');
+            const userInfoResult = await apiCall('GET', '/api/user_info');
+            if (userInfoResult.success && !userInfoResult.data.error) {
+                document.getElementById('userInfoStatus').textContent = '✅ 成功';
+                document.getElementById('userInfoStatus').className = 'status-icon success';
+                addLog(`✅ 用户信息获取成功: ${JSON.stringify(userInfoResult.data).substring(0, 100)}...`, 'success');
+            } else {
+                document.getElementById('userInfoStatus').textContent = '❌ 失败';
+                document.getElementById('userInfoStatus').className = 'status-icon error';
+                addLog(`❌ 用户信息获取失败: ${userInfoResult.data?.error}`, 'error');
+            }
+            
+            // 测试 4: 获取隧道列表
+            addLog('测试 4: 获取隧道列表...', 'info');
+            const tunnelsResult = await apiCall('GET', '/api/tunnels');
+            if (tunnelsResult.success && !tunnelsResult.data.error) {
+                const count = tunnelsResult.data.data?.proxies?.length || tunnelsResult.data.proxies?.length || 0;
+                document.getElementById('tunnelsStatus').textContent = `✅ ${count} 个`;
+                document.getElementById('tunnelsStatus').className = 'status-icon success';
+                addLog(`✅ 隧道列表获取成功，共 ${count} 个隧道`, 'success');
+            } else {
+                document.getElementById('tunnelsStatus').textContent = '❌ 失败';
+                document.getElementById('tunnelsStatus').className = 'status-icon error';
+                addLog(`❌ 隧道列表获取失败: ${tunnelsResult.data?.error}`, 'error');
+            }
+            
+            // 测试 5: 获取节点列表
+            addLog('测试 5: 获取节点列表...', 'info');
+            const nodesResult = await apiCall('GET', '/api/nodes');
+            if (nodesResult.success && !nodesResult.data.error) {
+                const count = nodesResult.data.data?.nodes?.length || nodesResult.data.nodes?.length || 0;
+                document.getElementById('nodesStatus').textContent = `✅ ${count} 个`;
+                document.getElementById('nodesStatus').className = 'status-icon success';
+                addLog(`✅ 节点列表获取成功，共 ${count} 个节点`, 'success');
+            } else {
+                document.getElementById('nodesStatus').textContent = '❌ 失败';
+                document.getElementById('nodesStatus').className = 'status-icon error';
+                addLog(`❌ 节点列表获取失败: ${nodesResult.data?.error}`, 'error');
+            }
+            
+            // 测试 6: 创建隧道数据
+            addLog('测试 6: 获取创建隧道数据...', 'info');
+            const createDataResult = await apiCall('GET', '/api/create_proxy_data');
+            if (createDataResult.success && !createDataResult.data.error) {
+                const nodeCount = createDataResult.data.data?.nodes?.length || createDataResult.data.nodes?.length || 0;
+                document.getElementById('createDataStatus').textContent = `✅ ${nodeCount} 个`;
+                document.getElementById('createDataStatus').className = 'status-icon success';
+                addLog(`✅ 创建隧道数据获取成功，共 ${nodeCount} 个节点`, 'success');
+            } else {
+                document.getElementById('createDataStatus').textContent = '❌ 失败';
+                document.getElementById('createDataStatus').className = 'status-icon error';
+                addLog(`❌ 创建隧道数据获取失败: ${createDataResult.data?.error}`, 'error');
+            }
+            
+            // 显示详细响应
+            document.getElementById('responseDetails').textContent = JSON.stringify({
+                '用户信息': userInfoResult,
+                '隧道列表': tunnelsResult,
+                '节点列表': nodesResult,
+                '创建数据': createDataResult
+            }, null, 2);
+            
+            addLog('=== 所有测试完成 ===', 'info');
+        }
+        
+        // 页面加载时检查服务状态
+        window.onload = function() {
+            addLog('诊断工具已启动', 'info');
+            addLog('请输入 Token 并运行测试以诊断问题', 'info');
+            
+            // 自动检测服务状态
+            apiCall('GET', '/api/user_info').then(result => {
+                if (result.success) {
+                    document.getElementById('serviceStatus').textContent = '✅ 正常';
+                    document.getElementById('serviceStatus').className = 'status-icon success';
+                    addLog('✅ 服务状态正常', 'success');
+                } else {
+                    document.getElementById('serviceStatus').textContent = '❌ 失败';
+                    document.getElementById('serviceStatus').className = 'status-icon error';
+                    addLog(`❌ 服务状态失败: ${result.error}`, 'error');
+                }
+            });
+        };
+    </script>
+</body>
+</html>
