@@ -9,7 +9,7 @@ import (
 
 const (
 	AppName   = "MeFrp-GR-Client"
-	Version   = "2.0.0"
+	Version   = "2.1.0"
 	UserAgent = "MeFrp-GR-Client/" + Version + " (+https://openlist.guo-ran.top:5244/MeFrp-GR-Client)"
 	APIBase   = "https://api.mefrp.com/api"
 )

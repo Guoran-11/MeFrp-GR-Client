@@ -90,6 +90,10 @@ func TestTrafficSeries(t *testing.T) {
 	if last.Total != 3.33 || last.Up != 0 || last.Down != 0 {
 		t.Errorf("last point = %+v", last)
 	}
+	// Usage is derived from the drop relative to the previous sampled day.
+	if last.Used != 27.42 {
+		t.Errorf("last used = %v, want 27.42", last.Used)
+	}
 	prev := series[len(series)-2]
 	if prev.Total != 30.75 {
 		t.Errorf("prev point = %+v", prev)
@@ -111,5 +115,36 @@ func TestTrafficSeries(t *testing.T) {
 	}
 	if got := len(s.TrafficSeries(500)); got != 90 {
 		t.Errorf("days=500 -> %d, want 90", got)
+	}
+}
+
+func TestTrafficUsedTracking(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	today := time.Now().Format("2006-01-02")
+	s.RecordTrafficTotal(today, 100)
+	s.RecordTrafficTotal(today, 80)  // consumed 20 MB
+	s.RecordTrafficTotal(today, 120) // sign-in top-up must not count as usage
+	s.RecordTrafficTotal(today, 110) // consumed another 10 MB
+
+	series := s.TrafficSeries(1)
+	if len(series) != 1 {
+		t.Fatalf("series = %+v", series)
+	}
+	if series[0].Total != 110 || series[0].Used != 30 {
+		t.Fatalf("point = %+v, want total=110 used=30", series[0])
+	}
+
+	// Persisted across reopen.
+	s2, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := s2.TrafficSeries(1)
+	if again[0].Used != 30 {
+		t.Errorf("reloaded used = %v, want 30", again[0].Used)
 	}
 }

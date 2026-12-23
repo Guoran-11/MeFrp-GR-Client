@@ -130,6 +130,10 @@ func buildCreatePayload(body map[string]any) map[string]any {
 	}
 	domain := normalizeDomain(pickString(body, "domain"), proxyType)
 
+	transport := pickString(body, "transportProtocol", "transport_protocol")
+	if transport == "" {
+		transport = "tcp"
+	}
 	payload := map[string]any{
 		"nodeId":               pickInt(body, "nodeId", "node_id"),
 		"proxyName":            pickString(body, "proxyName", "proxy_name", "name"),
@@ -139,11 +143,39 @@ func buildCreatePayload(body map[string]any) map[string]any {
 		"domain":               domain,
 		"proxyType":            proxyType,
 		"accessKey":            pickString(body, "accessKey", "access_key"),
+		"accessAuthEnabled":    pickBool(body, "accessAuthEnabled", "access_auth_enabled"),
 		"hostHeaderRewrite":    pickString(body, "hostHeaderRewrite", "host_header_rewrite"),
 		"headerXFromWhere":     pickString(body, "headerXFromWhere", "header_x_from_where"),
 		"proxyProtocolVersion": pickString(body, "proxyProtocolVersion", "proxy_protocol_version"),
 		"useEncryption":        pickBool(body, "useEncryption", "use_encryption"),
 		"useCompression":       pickBool(body, "useCompression", "use_compression"),
+		"transportProtocol":    transport,
+		// ME Frp 官网创建页（CreateProxy）提交的建站/安全相关字段
+		"httpPlugin":      pickString(body, "httpPlugin", "http_plugin"),
+		"httpUser":        pickString(body, "httpUser", "http_user"),
+		"httpPassword":    pickString(body, "httpPassword", "http_password"),
+		"crtPath":         pickString(body, "crtPath", "crt_path"),
+		"keyPath":         pickString(body, "keyPath", "key_path"),
+		"locations":       pickString(body, "locations"),
+		"requestHeaders":  pickMap(body, "requestHeaders", "request_headers"),
+		"responseHeaders": pickMap(body, "responseHeaders", "response_headers"),
+		"autoHTTPS":       pickBool(body, "autoHTTPS", "auto_https"),
+		// TOTP 动态码与免验证（官网「访问策略」）
+		"totpSecret":      pickString(body, "totpSecret", "totp_secret"),
+		"totpDigits":      pickInt(body, "totpDigits", "totp_digits"),
+		"totpPeriod":      pickInt(body, "totpPeriod", "totp_period"),
+		"totpSkew":        pickInt(body, "totpSkew", "totp_skew"),
+		"bypassIntranet":  pickBool(body, "bypassIntranet", "bypass_intranet"),
+		"rememberMinutes": pickInt(body, "rememberMinutes", "remember_minutes"),
+		"authRedirect":    pickString(body, "authRedirect", "auth_redirect"),
+	}
+	if certID := pickInt(body, "certId", "cert_id"); certID > 0 {
+		payload["certId"] = certID
+	}
+	// Backend rule (updated API docs): httpUser/httpPassword and accessKey
+	// cannot be supplied together.
+	if toString(payload["httpUser"]) != "" || toString(payload["httpPassword"]) != "" {
+		payload["accessKey"] = ""
 	}
 	return payload
 }
@@ -211,11 +243,9 @@ func (a *App) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		proxyType = "tcp"
 	}
 	isHTTP := proxyType == "http" || proxyType == "https"
-	var remotePort any
+	remotePort := pickInt(body, "remotePort", "remote_port")
 	if isHTTP {
-		remotePort = nil
-	} else {
-		remotePort = pickInt(body, "remotePort", "remote_port")
+		remotePort = 0
 	}
 	payload := map[string]any{
 		"proxyId":              proxyID,
@@ -234,6 +264,34 @@ func (a *App) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	if ak := pickString(body, "accessKey", "access_key"); ak != "" {
 		payload["accessKey"] = ak
+	}
+	// Optional ME Frp 5.x fields (official edit/create form).
+	for _, k := range []string{"httpPlugin", "httpUser", "httpPassword", "crtPath", "keyPath", "transportProtocol", "locations", "totpSecret", "authRedirect"} {
+		if v, ok := body[k]; ok && v != nil {
+			payload[k] = bodyStringField(v)
+		}
+	}
+	for _, k := range []string{"accessAuthEnabled", "autoHTTPS", "bypassIntranet"} {
+		if v, ok := body[k]; ok && v != nil {
+			payload[k] = toBool(v)
+		}
+	}
+	for _, k := range []string{"totpDigits", "totpPeriod", "totpSkew", "rememberMinutes"} {
+		if v, ok := body[k]; ok && v != nil {
+			payload[k] = toInt(v)
+		}
+	}
+	for _, k := range []string{"requestHeaders", "responseHeaders"} {
+		if v, ok := body[k]; ok && v != nil {
+			payload[k] = pickMap(body, k)
+		}
+	}
+	if cid := pickInt(body, "certId", "cert_id"); cid > 0 {
+		payload["certId"] = cid
+	}
+	// Backend rule: HTTP Basic Auth credentials and accessKey are mutually exclusive.
+	if toString(payload["httpUser"]) != "" || toString(payload["httpPassword"]) != "" {
+		payload["accessKey"] = ""
 	}
 	ctx, cancel := contextWithTimeout(25 * time.Second)
 	defer cancel()
@@ -324,6 +382,26 @@ func (a *App) handleOfflineAll(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := contextWithTimeout(40 * time.Second)
 	defer cancel()
 	c := a.client()
+	// Prefer the official batch endpoint added by the updated API docs; fall
+	// back to the legacy per-tunnel kick loop on older servers.
+	if resp, err := c.Do(ctx, http.MethodGet, "/auth/user/kickAllProxies", nil); err == nil {
+		msg := orDefaultMsg(resp.Message, "已强制下线所有在线隧道")
+		a.logf("[隧道] %s", msg)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"code":    200,
+			"message": msg,
+			"data":    decodeAny(resp.Data),
+			"method":  "kickAllProxies",
+		})
+		return
+	} else {
+		var me *mefrp.Error
+		if asError(err, &me) && me.Kind == mefrp.KindUnauthorized {
+			a.upstreamErr(w, err)
+			return
+		}
+		a.logf("[隧道] 批量下线接口不可用，回退逐个下线: %v", err)
+	}
 	proxies, _, err := a.fetchProxyList(ctx, c)
 	if err != nil {
 		a.upstreamErr(w, err)
@@ -644,6 +722,90 @@ func (a *App) handleFreePort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"code": 200, "data": decodeAny(resp.Data)})
+}
+
+// ---- certificates (used by the official-style create form: 证书库 / 本次上传) ----
+
+func (a *App) handleCertList(w http.ResponseWriter, r *http.Request) {
+	if _, ok := a.requireAuth(w); !ok {
+		return
+	}
+	ctx, cancel := contextWithTimeout(20 * time.Second)
+	defer cancel()
+	resp, err := a.client().Do(ctx, http.MethodGet, "/auth/cert/list", nil)
+	if err != nil {
+		a.upstreamErr(w, err)
+		return
+	}
+	certs := extractList(resp.Data, "certificates")
+	if certs == nil {
+		certs = []map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"code": 200, "data": map[string]any{"certificates": certs}})
+}
+
+func (a *App) handleCertCreate(w http.ResponseWriter, r *http.Request) {
+	if _, ok := a.requireAuth(w); !ok {
+		return
+	}
+	var body map[string]any
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(pickString(body, "name"))
+	certPem := pickString(body, "certPem", "cert_pem")
+	keyPem := pickString(body, "keyPem", "key_pem")
+	if name == "" || strings.TrimSpace(certPem) == "" || strings.TrimSpace(keyPem) == "" {
+		writeErr(w, http.StatusBadRequest, "证书名称、证书内容、私钥内容均为必填项")
+		return
+	}
+	ctx, cancel := contextWithTimeout(25 * time.Second)
+	defer cancel()
+	resp, err := a.client().Do(ctx, http.MethodPost, "/auth/cert/create", map[string]any{
+		"name":    name,
+		"certPem": certPem,
+		"keyPem":  keyPem,
+	})
+	if err != nil {
+		a.upstreamErr(w, err)
+		return
+	}
+	a.logf("[证书] 上传证书 %s 成功", name)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":    200,
+		"message": orDefaultMsg(resp.Message, "上传证书成功"),
+		"data":    decodeAny(resp.Data),
+	})
+}
+
+func (a *App) handleCertDelete(w http.ResponseWriter, r *http.Request) {
+	if _, ok := a.requireAuth(w); !ok {
+		return
+	}
+	var body map[string]any
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	certID := pickInt(body, "certId", "cert_id", "id")
+	if certID <= 0 {
+		writeErr(w, http.StatusBadRequest, "缺少证书 ID")
+		return
+	}
+	ctx, cancel := contextWithTimeout(20 * time.Second)
+	defer cancel()
+	resp, err := a.client().Do(ctx, http.MethodPost, "/auth/cert/delete", map[string]any{"certId": certID})
+	if err != nil {
+		a.upstreamErr(w, err)
+		return
+	}
+	a.logf("[证书] 删除证书 #%d 成功", certID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":    200,
+		"message": orDefaultMsg(resp.Message, "删除证书成功"),
+		"data":    decodeAny(resp.Data),
+	})
 }
 
 func orDefaultMsg(s, def string) string {

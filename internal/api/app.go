@@ -30,11 +30,40 @@ func WithOpenCaptcha(fn func(string) error) Option {
 	return func(a *App) { a.onOpenCaptcha = fn }
 }
 
+// WithCaptchaWatcher registers a callback that injects the auto-capture script
+// into the in-app captcha window. flowID identifies the pending flow and
+// callbackURL is the loopback endpoint the page reports the captcha code to.
+func WithCaptchaWatcher(fn func(flowID, callbackURL string)) Option {
+	return func(a *App) { a.onCaptchaWatcher = fn }
+}
+
+// WithCaptchaCaptured registers a callback invoked when a captcha code has been
+// captured (e.g. to close the captcha window and refocus the main window).
+func WithCaptchaCaptured(fn func(flowID, code string)) Option {
+	return func(a *App) { a.onCaptchaCaptured = fn }
+}
+
 // WithQuit overrides how the application is closed.
 func WithQuit(fn func()) Option { return func(a *App) { a.onQuit = fn } }
 
 // WithAPIBase overrides the upstream API base URL (tests).
 func WithAPIBase(base string) Option { return func(a *App) { a.apiBase = base } }
+
+// WithWindowMinimise overrides how the custom title bar minimises the window.
+func WithWindowMinimise(fn func()) Option { return func(a *App) { a.onWinMinimise = fn } }
+
+// WithWindowToggleMaximise overrides how the custom title bar toggles maximise
+// and returns whether the window is maximised afterwards.
+func WithWindowToggleMaximise(fn func() bool) Option {
+	return func(a *App) { a.onWinToggleMaximise = fn }
+}
+
+// WithWindowClose overrides how the custom title bar's close button behaves
+// (hides the window to the tray, matching the native close button).
+func WithWindowClose(fn func()) Option { return func(a *App) { a.onWinClose = fn } }
+
+// WithWindowState reports whether the window is currently maximised.
+func WithWindowState(fn func() bool) Option { return func(a *App) { a.onWinState = fn } }
 
 // App is both the HTTP handler and the application service container.
 type App struct {
@@ -47,22 +76,38 @@ type App struct {
 	routes        map[string]map[string]http.HandlerFunc
 	onOpenURL     func(string) error
 	onOpenCaptcha func(string) error
-	onQuit        func()
-	logMu         sync.Mutex
-	logs          []string
-	stopOnce      sync.Once
-	stopCh        chan struct{}
+	// Captcha auto-capture: the in-app captcha window reports the solved code
+	// back through a short-lived loopback listener.
+	onCaptchaWatcher  func(flowID, callbackURL string)
+	onCaptchaCaptured func(flowID, code string)
+	captchaMu         sync.Mutex
+	captchaFlows      map[string]*captchaFlow
+	activeCaptchaID   string
+	onQuit            func()
+	// Custom title bar window controls (wired to Wails in main.go).
+	onWinMinimise       func()
+	onWinToggleMaximise func() bool
+	onWinClose          func()
+	onWinState          func() bool
+	logMu               sync.Mutex
+	logs                []string
+	stopOnce            sync.Once
+	stopCh              chan struct{}
+	passkeyMu           sync.Mutex
+	passkeyFlows        map[string]*passkeyFlow
 }
 
 // New builds the API application.
 func New(cfg config.Paths, st *store.Store, fm *frpc.Manager, opts ...Option) *App {
 	a := &App{
-		cfg:     cfg,
-		store:   st,
-		frpc:    fm,
-		apiBase: config.APIBase,
-		logs:    make([]string, 0, 256),
-		stopCh:  make(chan struct{}),
+		cfg:          cfg,
+		store:        st,
+		frpc:         fm,
+		apiBase:      config.APIBase,
+		logs:         make([]string, 0, 256),
+		stopCh:       make(chan struct{}),
+		passkeyFlows: map[string]*passkeyFlow{},
+		captchaFlows: map[string]*captchaFlow{},
 	}
 	for _, o := range opts {
 		o(a)

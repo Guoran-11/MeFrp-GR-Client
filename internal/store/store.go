@@ -16,7 +16,8 @@ import (
 )
 
 type trafficPoint struct {
-	Total float64 `json:"total"` // MB, last sampled value of the day
+	Total float64 `json:"total"`          // MB, last sampled remaining traffic of the day
+	Used  float64 `json:"used,omitempty"` // MB, traffic consumed during the day (estimated from samples)
 }
 
 // SeriesPoint is one day in the traffic history chart.
@@ -24,7 +25,8 @@ type SeriesPoint struct {
 	Date  string  `json:"date"`
 	Up    float64 `json:"up"`
 	Down  float64 `json:"down"`
-	Total float64 `json:"total"`
+	Used  float64 `json:"used"`  // MB consumed that day
+	Total float64 `json:"total"` // MB remaining at the end of the day
 }
 
 // Store is a small JSON-backed store guarded by a mutex.
@@ -163,7 +165,14 @@ func (s *Store) saveTrafficLocked() {
 func (s *Store) RecordTrafficTotal(date string, totalMB float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.traffic[date] = trafficPoint{Total: totalMB}
+	prev := s.traffic[date]
+	used := prev.Used
+	// A lower remaining balance means traffic was consumed; a higher one is a
+	// sign-in / top-up, which must not be counted as usage.
+	if prev.Total > 0 && totalMB < prev.Total {
+		used += prev.Total - totalMB
+	}
+	s.traffic[date] = trafficPoint{Total: totalMB, Used: round2(used)}
 	if len(s.traffic) > 400 {
 		cutoff := time.Now().AddDate(0, 0, -400).Format("2006-01-02")
 		for k := range s.traffic {
@@ -187,14 +196,25 @@ func (s *Store) TrafficSeries(days int) []SeriesPoint {
 	defer s.mu.Unlock()
 	out := make([]SeriesPoint, 0, days)
 	now := time.Now()
+	prevTotal := 0.0
 	for i := days - 1; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i)
 		key := d.Format("2006-01-02")
 		p := s.traffic[key]
+		used := p.Used
+		// Older records only stored the remaining balance: estimate the day's
+		// usage from the drop relative to the previous sampled day.
+		if used == 0 && p.Total > 0 && prevTotal > 0 && p.Total < prevTotal {
+			used = prevTotal - p.Total
+		}
 		out = append(out, SeriesPoint{
 			Date:  d.Format("1/2"),
 			Total: round2(p.Total),
+			Used:  round2(used),
 		})
+		if p.Total > 0 {
+			prevTotal = p.Total
+		}
 	}
 	return out
 }

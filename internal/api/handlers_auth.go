@@ -3,14 +3,17 @@ package api
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"mefrp-gr-client/internal/config"
 	"mefrp-gr-client/internal/mefrp"
+	"mefrp-gr-client/internal/store"
 )
 
 // decodeCaptcha extracts the captcha token from whatever the user pasted:
@@ -210,17 +213,30 @@ func (a *App) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	username := pickString(body, "username")
-	if username == "" {
-		writeErr(w, http.StatusBadRequest, "用户名不能为空")
+	username := strings.TrimSpace(pickString(body, "username"))
+	email := strings.TrimSpace(pickString(body, "email"))
+	password := pickString(body, "password")
+	emailCode := pickString(body, "emailCode", "email_code")
+	if username == "" && email == "" {
+		writeErr(w, http.StatusBadRequest, "用户名或邮箱不能为空")
 		return
+	}
+	payload := map[string]any{}
+	if username != "" {
+		payload["username"] = username
+	}
+	if email != "" {
+		payload["email"] = email
+	}
+	if password != "" {
+		payload["password"] = password
+	}
+	if emailCode != "" {
+		payload["emailCode"] = emailCode
 	}
 	ctx, cancel := contextWithTimeout(15 * time.Second)
 	defer cancel()
-	resp, err := a.clientWith("").Do(ctx, http.MethodPost, "/public/iforgot", map[string]any{
-		"username": username,
-		"email":    pickString(body, "email"),
-	})
+	resp, err := a.clientWith("").Do(ctx, http.MethodPost, "/public/iforgot", payload)
 	if err != nil {
 		a.upstreamErr(w, err)
 		return
@@ -299,6 +315,11 @@ func (a *App) handleUserInfo(w http.ResponseWriter, r *http.Request) {
 		"outBound":    d["outBound"],
 		"regTime":     d["regTime"],
 		"status":      d["status"],
+		// ME Frp 5.2x additions: enum realname state, exact byte balance and
+		// VIP expiry (only present for VIP accounts).
+		"realnameStatus": d["realnameStatus"],
+		"trafficBytes":   d["trafficBytes"],
+		"vipExpireTime":  d["vipExpireTime"],
 	})
 }
 
@@ -380,7 +401,7 @@ func (a *App) handleOperationLogList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := url.Values{}
-	for _, k := range []string{"page", "pageSize", "startTime", "endTime"} {
+	for _, k := range []string{"page", "pageSize", "startTime", "endTime", "category"} {
 		if v := r.URL.Query().Get(k); v != "" {
 			q.Set(k, v)
 		}
@@ -461,7 +482,51 @@ func (a *App) handleSign(w http.ResponseWriter, r *http.Request) {
 	}
 	a.logf("[签到] 签到成功: %s", resp.Message)
 	go a.sampleTraffic()
-	writeJSON(w, http.StatusOK, map[string]any{"code": 200, "message": resp.Message, "data": decodeAny(resp.Data)})
+	out := map[string]any{"code": 200, "message": resp.Message, "data": decodeAny(resp.Data)}
+	// ME Frp returns e.g. "签到成功，获得 10 GB 流量" or (VIP) "签到成功，获得 10 + 10 GB 流量";
+	// parse the granted traffic so the UI can show the total gained.
+	if gb, text, ok := parseSignGain(resp.Message); ok {
+		out["gained_gb"] = gb
+		out["gained_text"] = text
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// signGainRe matches traffic amounts in the upstream sign message, including
+// additive forms like "10 + 10 GB".
+var signGainRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)(?:\s*\+\s*(\d+(?:\.\d+)?))?\s*(TB|GB|MB|KB)`)
+
+// parseSignGain extracts the total traffic granted by a sign-in from the
+// upstream message. It returns the amount in GB and a display string such as
+// "20 GB"; ok is false when the message has no recognisable amount.
+func parseSignGain(message string) (gb float64, text string, ok bool) {
+	for _, m := range signGainRe.FindAllStringSubmatch(message, -1) {
+		mult := 1.0
+		switch strings.ToUpper(m[3]) {
+		case "TB":
+			mult = 1024
+		case "MB":
+			mult = 1 / 1024.0
+		case "KB":
+			mult = 1 / (1024.0 * 1024.0)
+		}
+		if a, err := strconv.ParseFloat(m[1], 64); err == nil {
+			gb += a * mult
+			ok = true
+		}
+		if m[2] != "" {
+			if b, err := strconv.ParseFloat(m[2], 64); err == nil {
+				gb += b * mult
+			}
+		}
+	}
+	if !ok {
+		return 0, "", false
+	}
+	if math.Abs(gb-math.Round(gb)) < 0.005 {
+		return gb, strconv.FormatInt(int64(math.Round(gb)), 10) + " GB", true
+	}
+	return gb, strconv.FormatFloat(gb, 'f', 2, 64) + " GB", true
 }
 
 func (a *App) handleStoreProducts(w http.ResponseWriter, r *http.Request) {
@@ -571,10 +636,143 @@ func (a *App) handleTrafficHistory(w http.ResponseWriter, r *http.Request) {
 	if days <= 0 {
 		days = 7
 	}
+	if days > 90 {
+		days = 90
+	}
+
+	// Preferred source: the official /auth/user/trafficStats endpoint added to
+	// the public API (daily inbound/outbound/total usage, in bytes).
+	if series, ok := a.fetchOfficialTrafficSeries(days); ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"series": series,
+			"source": "official-traffic-stats",
+		})
+		return
+	}
+
+	// Fallback for older servers / network failures: local sampler.
+	var local []store.SeriesPoint
+	if a.store != nil {
+		local = a.store.TrafficSeries(days)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"series": a.store.TrafficSeries(days),
+		"series": local,
 		"source": "local-sampler",
 	})
+}
+
+func toAnySlice(v any) []any {
+	if s, ok := v.([]any); ok {
+		return s
+	}
+	return nil
+}
+
+// trafficDateLabel converts an API date "2006-01-02" into the compact "1/2"
+// label used by the chart.
+func trafficDateLabel(s string) string {
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return strconv.Itoa(int(t.Month())) + "/" + strconv.Itoa(t.Day())
+	}
+	return s
+}
+
+func bytesToMiB(bytes float64) float64 {
+	if bytes <= 0 {
+		return 0
+	}
+	return math.Round(bytes/1048576*1e6) / 1e6
+}
+
+// fetchOfficialTrafficSeries queries /auth/user/trafficStats and merges the
+// result with local remaining-traffic samples (and a backward reconstruction
+// from the current balance) so the dual-curve chart keeps working.
+func (a *App) fetchOfficialTrafficSeries(days int) ([]store.SeriesPoint, bool) {
+	token := a.currentToken()
+	if token == "" {
+		return nil, false
+	}
+	ctx, cancel := contextWithTimeout(15 * time.Second)
+	defer cancel()
+	c := a.clientWith(token)
+	resp, err := c.Do(ctx, http.MethodPost, "/auth/user/trafficStats", map[string]any{
+		"datePeriod": days,
+		"period":     days,
+	})
+	if err != nil {
+		a.logf("[流量] 官方流量统计获取失败，回退本地采样: %v", err)
+		return nil, false
+	}
+	d := mefrp.DataMap(resp)
+	datesRaw := toAnySlice(d["dates"])
+	if len(datesRaw) == 0 {
+		return nil, false
+	}
+	inRaw := toAnySlice(d["trafficIn"])
+	outRaw := toAnySlice(d["trafficOut"])
+	totalRaw := toAnySlice(d["totalTraffic"])
+	if len(totalRaw) != len(datesRaw) {
+		return nil, false
+	}
+
+	n := len(datesRaw)
+	series := make([]store.SeriesPoint, n)
+	usedMB := make([]float64, n)
+	labels := make([]string, n)
+	for i := 0; i < n; i++ {
+		labels[i] = trafficDateLabel(toString(datesRaw[i]))
+		var in, out float64
+		if i < len(inRaw) {
+			in = toFloat(inRaw[i])
+		}
+		if i < len(outRaw) {
+			out = toFloat(outRaw[i])
+		}
+		used := toFloat(totalRaw[i])
+		series[i] = store.SeriesPoint{
+			Date: labels[i],
+			Up:   bytesToMiB(in),
+			Down: bytesToMiB(out),
+			Used: bytesToMiB(used),
+		}
+		usedMB[i] = bytesToMiB(used)
+	}
+
+	// Local remaining-balance samples (MiB) keyed by chart label.
+	localTotals := map[string]float64{}
+	if a.store != nil {
+		for _, p := range a.store.TrafficSeries(days) {
+			if p.Total > 0 {
+				localTotals[p.Date] = p.Total
+			}
+		}
+	}
+	// Current remaining balance (MiB) from /auth/user/info, used to reconstruct
+	// historical remaining values when local samples are missing.
+	remaining := 0.0
+	if infoResp, err := c.Do(ctx, http.MethodGet, "/auth/user/info", nil); err == nil {
+		remaining = toFloat(mefrp.DataMap(infoResp)["traffic"])
+	}
+	if remaining <= 0 {
+		for _, p := range series {
+			if lt := localTotals[p.Date]; lt > 0 {
+				remaining = lt
+			}
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		if lt := localTotals[labels[i]]; lt > 0 {
+			remaining = lt
+		}
+		series[i].Total = round2(remaining)
+		// Walk back one day: end-of-day(i-1) = end-of-day(i) + usage(i).
+		remaining += usedMB[i]
+	}
+	return series, true
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
 }
 
 func (a *App) handleConsoleLog(w http.ResponseWriter, r *http.Request) {
@@ -617,24 +815,56 @@ const captchaPageURL = "https://www.mefrp.com/3rdparty/captcha?client=MeFrp-GR-C
 // handleOpenCaptcha opens the official captcha page in an in-app window when
 // available (so the user does not leave the client), falling back to the
 // system browser. The URL is fixed on the server side.
+//
+// Each call starts a short-lived loopback listener; in window mode the injected
+// watcher reports the solved code back to it, and the main window polls
+// /api/captcha/result to auto-fill and auto-submit.
 func (a *App) handleOpenCaptcha(w http.ResponseWriter, r *http.Request) {
+	// Cancel any previous pending flow so stale pollers stop cleanly.
+	a.cancelPendingCaptchaFlows()
+
+	if a.onOpenCaptcha == nil && a.onOpenURL == nil {
+		writeErr(w, http.StatusInternalServerError, "当前环境不支持打开验证页面")
+		return
+	}
+	flow, callbackURL, err := a.newCaptchaFlow()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "创建本地回调服务失败: "+err.Error())
+		return
+	}
 	if a.onOpenCaptcha != nil {
 		if err := a.onOpenCaptcha(captchaPageURL); err == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "window", "url": captchaPageURL})
+			if a.onCaptchaWatcher != nil {
+				a.onCaptchaWatcher(flow.id, callbackURL)
+			}
+			a.logf("[验证码] 已打开应用内验证窗口")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":          true,
+				"mode":        "window",
+				"flowId":      flow.id,
+				"autoCapture": a.onCaptchaWatcher != nil,
+			})
 			return
 		} else {
 			a.logf("[验证码] 打开应用内验证窗口失败，回退到系统浏览器: %v", err)
 		}
 	}
 	if a.onOpenURL == nil {
+		a.finishCaptchaFlow(flow, "cancelled", "")
 		writeErr(w, http.StatusInternalServerError, "当前环境不支持打开验证页面")
 		return
 	}
 	if err := a.onOpenURL(captchaPageURL); err != nil {
+		a.finishCaptchaFlow(flow, "cancelled", "")
 		writeErr(w, http.StatusInternalServerError, "打开验证页面失败: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "browser", "url": captchaPageURL})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"mode":        "browser",
+		"flowId":      flow.id,
+		"autoCapture": false,
+	})
 }
 
 func (a *App) handleShutdown(w http.ResponseWriter, r *http.Request) {

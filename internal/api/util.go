@@ -189,6 +189,36 @@ func pickBool(m map[string]any, keys ...string) bool {
 	return false
 }
 
+// pickMap returns a string-keyed object for the first matching key, or an
+// empty object when missing / not an object (ME Frp expects {} not null).
+func pickMap(m map[string]any, keys ...string) map[string]any {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			if mm, ok := v.(map[string]any); ok {
+				return mm
+			}
+		}
+	}
+	return map[string]any{}
+}
+
+// bodyStringField turns an incoming JSON value into the string form expected
+// by the upstream API. Arrays (e.g. locations as ["/a","/b"]) are serialised
+// as JSON strings, mirroring the official web client.
+func bodyStringField(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []any:
+		if b, err := json.Marshal(t); err == nil {
+			return string(b)
+		}
+		return ""
+	default:
+		return toString(v)
+	}
+}
+
 func bodyMap(r *http.Request) (map[string]any, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,10 +30,11 @@ import (
 // ---- mock ME Frp 5.0 upstream ----
 
 type upstreamCall struct {
-	Method string
-	Path   string
-	Query  string
-	Body   map[string]any
+	Method  string
+	Path    string
+	Query   string
+	Body    map[string]any
+	Headers http.Header
 }
 
 type mockUpstream struct {
@@ -265,7 +267,7 @@ func newMockUpstream() *mockUpstream {
 			_ = json.Unmarshal(raw, &body)
 		}
 		m.mu.Lock()
-		m.calls = append(m.calls, upstreamCall{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Body: body})
+		m.calls = append(m.calls, upstreamCall{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Body: body, Headers: r.Header.Clone()})
 		h := m.routes[r.Method+" "+r.URL.Path]
 		m.mu.Unlock()
 		if h == nil {
@@ -536,8 +538,8 @@ func TestUpdateTunnel(t *testing.T) {
 	if body["proxyId"] != float64(5) || body["proxyType"] != "https" {
 		t.Errorf("unexpected update body: %v", body)
 	}
-	if body["remotePort"] != nil {
-		t.Errorf("https remotePort should be null: %#v", body["remotePort"])
+	if body["remotePort"] != float64(0) {
+		t.Errorf("https remotePort should be 0 per updated API docs: %#v", body["remotePort"])
 	}
 	if body["domain"] != `["x.example.com","y.example.com"]` {
 		t.Errorf("domain = %v", body["domain"])
@@ -940,6 +942,42 @@ func TestSignFlow(t *testing.T) {
 	if out["need_captcha"] != true {
 		t.Errorf("need_captcha = %v", out["need_captcha"])
 	}
+
+	// Success with additive traffic message → gained_text sums the parts.
+	env.up.on("POST", "/auth/user/sign", func(w http.ResponseWriter, r *http.Request) {
+		writeEnv(w, 200, nil, "签到成功，获得 10 + 10 GB 流量")
+	})
+	rec, out = doReq(t, env.app, http.MethodPost, "/sign", map[string]any{"captcha_token": "good"})
+	requireStatus(t, rec, 200)
+	if out["gained_text"] != "20 GB" || out["gained_gb"] != float64(20) {
+		t.Errorf("gained = %v / %v, want 20 GB", out["gained_text"], out["gained_gb"])
+	}
+	if out["message"] != "签到成功，获得 10 + 10 GB 流量" {
+		t.Errorf("message = %v", out["message"])
+	}
+}
+
+func TestParseSignGain(t *testing.T) {
+	cases := []struct {
+		in   string
+		gb   float64
+		text string
+		ok   bool
+	}{
+		{"签到成功，获得 10 GB 流量", 10, "10 GB", true},
+		{"签到成功，获得 10 + 10 GB 流量", 20, "20 GB", true},
+		{"签到成功，获得 5.5 GB 流量", 5.5, "5.50 GB", true},
+		{"签到成功，获得 512 MB 流量", 0.5, "0.50 GB", true},
+		{"签到成功，获得 1 GB + 512 MB 流量", 1.5, "1.50 GB", true},
+		{"签到成功", 0, "", false},
+		{"", 0, "", false},
+	}
+	for _, c := range cases {
+		gb, text, ok := parseSignGain(c.in)
+		if ok != c.ok || text != c.text || math.Abs(gb-c.gb) > 1e-6 {
+			t.Errorf("parseSignGain(%q) = (%v, %q, %v), want (%v, %q, %v)", c.in, gb, text, ok, c.gb, c.text, c.ok)
+		}
+	}
 }
 
 func TestTunnelsEmptyShapeNotMangled(t *testing.T) {
@@ -994,6 +1032,9 @@ func TestTrafficHistoryLocal(t *testing.T) {
 	last := series[2].(map[string]any)
 	if last["total"] != float64(10) {
 		t.Errorf("today total = %v", last["total"])
+	}
+	if _, ok := last["used"]; !ok {
+		t.Errorf("today point missing used field: %v", last)
 	}
 }
 
@@ -1242,5 +1283,311 @@ func TestDecodeCaptcha(t *testing.T) {
 		if got := decodeCaptcha(c.in); got != c.want {
 			t.Errorf("%s: decodeCaptcha(%q) = %q, want %q", c.name, c.in, got, c.want)
 		}
+	}
+}
+
+func TestCreateTunnelOfficialFields(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	rec, _ := doReq(t, env.app, http.MethodPost, "/proxy/create", map[string]any{
+		"nodeId": 117, "proxyName": "web-https", "proxyType": "https",
+		"localIp": "127.0.0.1", "localPort": 8080, "remotePort": 0,
+		"domain":    "a.example.com,b.example.com",
+		"accessKey": "secret-key-123", "accessAuthEnabled": false,
+		"httpPlugin": "https2http", "httpUser": "u", "httpPassword": "p",
+		"crtPath": "/etc/crt/a.crt", "keyPath": "/etc/crt/a.key",
+		"transportProtocol": "quic", "proxyProtocolVersion": "v2",
+		"useEncryption": true, "useCompression": true, "autoHTTPS": true,
+		"locations": `["/api"]`, "hostHeaderRewrite": "localhost",
+		"requestHeaders":  map[string]any{"X-Test": "1"},
+		"responseHeaders": map[string]any{"X-Resp": "2"},
+		"certId":          9,
+		"totpSecret":      "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "totpDigits": 6, "totpPeriod": 30, "totpSkew": 1,
+		"bypassIntranet": true, "rememberMinutes": 60, "authRedirect": "/dashboard",
+	})
+	requireStatus(t, rec, 200)
+	body := env.up.callsTo("POST", "/auth/proxy/create")[0].Body
+	checks := map[string]any{
+		"proxyType": "https", "domain": `["a.example.com","b.example.com"]`,
+		"httpPlugin": "https2http", "httpUser": "u", "httpPassword": "p",
+		"crtPath": "/etc/crt/a.crt", "keyPath": "/etc/crt/a.key",
+		"transportProtocol": "quic", "proxyProtocolVersion": "v2",
+		"useEncryption": true, "useCompression": true, "autoHTTPS": true,
+		"locations": `["/api"]`, "hostHeaderRewrite": "localhost",
+		// Updated API rule: httpUser/httpPassword and accessKey cannot coexist,
+		// so the conflicting accessKey is dropped server-side.
+		"accessKey": "", "totpSecret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+		"totpDigits": float64(6), "totpPeriod": float64(30), "bypassIntranet": true,
+		"rememberMinutes": float64(60), "authRedirect": "/dashboard", "certId": float64(9),
+	}
+	for k, want := range checks {
+		if body[k] != want {
+			t.Errorf("%s = %#v, want %#v", k, body[k], want)
+		}
+	}
+	reqH, _ := body["requestHeaders"].(map[string]any)
+	respH, _ := body["responseHeaders"].(map[string]any)
+	if reqH["X-Test"] != "1" || respH["X-Resp"] != "2" {
+		t.Errorf("headers not forwarded: req=%v resp=%v", body["requestHeaders"], body["responseHeaders"])
+	}
+
+	// TCP without optional fields still sends sane defaults.
+	rec, _ = doReq(t, env.app, http.MethodPost, "/proxy/create", map[string]any{
+		"nodeId": 2, "proxyName": "mc2", "proxyType": "tcp", "localPort": 25565, "remotePort": 30003,
+	})
+	requireStatus(t, rec, 200)
+	body = env.up.callsTo("POST", "/auth/proxy/create")[1].Body
+	if body["transportProtocol"] != "tcp" {
+		t.Errorf("transportProtocol default = %#v", body["transportProtocol"])
+	}
+	if _, ok := body["certId"]; ok {
+		t.Errorf("certId should be omitted when 0: %#v", body["certId"])
+	}
+	if body["httpPlugin"] != "" || body["accessKey"] != "" {
+		t.Errorf("unexpected non-empty optional fields: %v", body)
+	}
+}
+
+func TestCertListAndCreate(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	env.up.jsonOK("GET", "/auth/cert/list", map[string]any{
+		"certificates": []any{
+			map[string]any{"certId": 3, "name": "demo", "domains": `["a.example.com"]`, "notAfter": 1800000000},
+		},
+	}, "ok")
+	env.up.jsonOK("POST", "/auth/cert/create", map[string]any{"certId": 7}, "上传证书成功")
+
+	rec, out := doReq(t, env.app, http.MethodGet, "/cert/list", nil)
+	requireStatus(t, rec, 200)
+	data, _ := out["data"].(map[string]any)
+	certs, _ := data["certificates"].([]any)
+	if len(certs) != 1 {
+		t.Fatalf("certificates = %#v", out)
+	}
+
+	rec, out = doReq(t, env.app, http.MethodPost, "/cert/create", map[string]any{
+		"name": "demo", "certPem": "CERT", "keyPem": "KEY",
+	})
+	requireStatus(t, rec, 200)
+	if d, _ := out["data"].(map[string]any); d["certId"] != float64(7) {
+		t.Fatalf("create resp = %#v", out)
+	}
+	body := env.up.callsTo("POST", "/auth/cert/create")[0].Body
+	if body["name"] != "demo" || body["certPem"] != "CERT" || body["keyPem"] != "KEY" {
+		t.Errorf("cert create body = %v", body)
+	}
+
+	// Missing fields -> 400, no upstream call.
+	rec, _ = doReq(t, env.app, http.MethodPost, "/cert/create", map[string]any{"name": "demo"})
+	requireStatus(t, rec, 400)
+	if n := len(env.up.callsTo("POST", "/auth/cert/create")); n != 1 {
+		t.Errorf("upstream cert create calls = %d, want 1", n)
+	}
+}
+
+func TestTrafficHistoryOfficialStats(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	env.up.jsonOK("POST", "/auth/user/trafficStats", map[string]any{
+		"dates":        []any{"2026-12-21", "2026-12-22", "2026-12-23"},
+		"trafficIn":    []any{0, 1048576, 2097152}, // 0 / 1 / 2 MiB
+		"trafficOut":   []any{0, 524288, 1048576},  // 0 / 0.5 / 1 MiB
+		"totalTraffic": []any{0, 1572864, 3145728}, // 0 / 1.5 / 3 MiB
+	}, "获取流量统计数据成功")
+	env.store.RecordTrafficTotal("2026-12-22", 999)
+
+	rec, out := doReq(t, env.app, http.MethodGet, "/traffic/history?days=3", nil)
+	requireStatus(t, rec, 200)
+	if out["source"] != "official-traffic-stats" {
+		t.Fatalf("source = %v, want official-traffic-stats", out["source"])
+	}
+	call := env.up.callsTo("POST", "/auth/user/trafficStats")
+	if len(call) != 1 || call[0].Body["datePeriod"] != float64(3) || call[0].Body["period"] != float64(3) {
+		t.Fatalf("trafficStats call = %+v", call)
+	}
+	series, _ := out["series"].([]any)
+	if len(series) != 3 {
+		t.Fatalf("series len = %d", len(series))
+	}
+	p0 := series[0].(map[string]any)
+	p1 := series[1].(map[string]any)
+	p2 := series[2].(map[string]any)
+	if p2["date"] != "12/23" || p1["date"] != "12/22" || p0["date"] != "12/21" {
+		t.Errorf("dates = %v / %v / %v", p2["date"], p1["date"], p0["date"])
+	}
+	if p2["used"] != float64(3) || p2["up"] != float64(2) || p2["down"] != float64(1) {
+		t.Errorf("today point = %v", p2)
+	}
+	// Local sample wins for 12-22; missing days are reconstructed backwards
+	// from the current remaining balance returned by /auth/user/info (12345).
+	if p1["total"] != float64(999) {
+		t.Errorf("12/22 total = %v, want local sample 999", p1["total"])
+	}
+	if p0["total"] != float64(1000.5) {
+		t.Errorf("12/21 reconstructed total = %v, want 1000.5", p0["total"])
+	}
+	if p2["total"] != float64(12345) {
+		t.Errorf("12/23 total = %v, want current balance 12345", p2["total"])
+	}
+}
+
+func TestKickAllProxiesPreferred(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	env.up.jsonOK("GET", "/auth/user/kickAllProxies", nil, "强制下线隧道成功")
+
+	rec, out := doReq(t, env.app, http.MethodPost, "/user/offlineAll", map[string]any{})
+	requireStatus(t, rec, 200)
+	if out["method"] != "kickAllProxies" {
+		t.Errorf("method = %v, want kickAllProxies", out["method"])
+	}
+	if !strings.Contains(fmt.Sprint(out["message"]), "强制下线隧道成功") {
+		t.Errorf("message = %v", out["message"])
+	}
+	if n := len(env.up.callsTo("POST", "/auth/proxy/kick")); n != 0 {
+		t.Errorf("legacy kick calls = %d, want 0", n)
+	}
+	if n := len(env.up.callsTo("GET", "/auth/user/kickAllProxies")); n != 1 {
+		t.Errorf("kickAllProxies calls = %d, want 1", n)
+	}
+}
+
+func TestUserInfoPassesThroughNewFields(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	env.up.jsonOK("GET", "/auth/user/info", map[string]any{
+		"userId": 7, "username": "u", "email": "u@example.com", "group": "default",
+		"friendlyGroup": "正式用户", "isRealname": true, "realnameStatus": "verified",
+		"traffic": 100, "trafficBytes": "104857600", "usedProxies": 1, "maxProxies": 10,
+		"inBound": 3200, "outBound": 3200, "todaySigned": false, "vipExpireTime": 1800000000,
+	}, "获取用户信息成功")
+
+	rec, out := doReq(t, env.app, http.MethodGet, "/user_info", nil)
+	requireStatus(t, rec, 200)
+	if out["realnameStatus"] != "verified" || out["trafficBytes"] != "104857600" || out["vipExpireTime"] != float64(1800000000) {
+		t.Errorf("new fields missing: %v", out)
+	}
+	if out["traffic"] != float64(100) || out["userGroup"] != "正式用户" {
+		t.Errorf("legacy fields broken: %v", out)
+	}
+}
+
+func TestCreateTunnelHttpAuthClearsAccessKey(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	rec, _ := doReq(t, env.app, http.MethodPost, "/proxy/create", map[string]any{
+		"nodeId": 1, "proxyName": "web-basic", "proxyType": "http",
+		"localPort": 8080, "domain": "a.example.com",
+		"httpUser": "alice", "httpPassword": "secret", "accessKey": "should-be-dropped",
+	})
+	requireStatus(t, rec, 200)
+	body := env.up.callsTo("POST", "/auth/proxy/create")[0].Body
+	if body["httpUser"] != "alice" || body["httpPassword"] != "secret" {
+		t.Errorf("http auth fields = %v / %v", body["httpUser"], body["httpPassword"])
+	}
+	if body["accessKey"] != "" {
+		t.Errorf("accessKey should be cleared when httpUser/httpPassword set: %#v", body["accessKey"])
+	}
+}
+
+func TestUpdateTunnelExtendedFields(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	rec, _ := doReq(t, env.app, http.MethodPost, "/proxy/update", map[string]any{
+		"proxyId": 8, "proxyName": "web", "proxyType": "http", "nodeId": 1,
+		"localIp": "127.0.0.1", "localPort": 8080, "domain": "a.example.com",
+		"locations":      []any{"/api", "/static"},
+		"requestHeaders": map[string]any{"X-Test": "1"}, "responseHeaders": map[string]any{"X-Resp": "2"},
+		"httpPlugin": "http2https", "httpUser": "u", "httpPassword": "p", "accessKey": "drop-me",
+		"transportProtocol": "quic", "accessAuthEnabled": true, "autoHTTPS": true,
+		"totpSecret": "SECRET", "totpDigits": 8, "totpPeriod": 60, "totpSkew": 2,
+		"bypassIntranet": true, "rememberMinutes": 30, "authRedirect": "/dashboard",
+	})
+	requireStatus(t, rec, 200)
+	body := env.up.callsTo("POST", "/auth/proxy/update")[0].Body
+	if body["remotePort"] != float64(0) {
+		t.Errorf("http remotePort = %#v, want 0", body["remotePort"])
+	}
+	if body["locations"] != `["/api","/static"]` {
+		t.Errorf("locations = %#v", body["locations"])
+	}
+	if body["httpPlugin"] != "http2https" || body["transportProtocol"] != "quic" || body["accessAuthEnabled"] != true || body["autoHTTPS"] != true {
+		t.Errorf("optional fields not forwarded: %v", body)
+	}
+	if body["totpSecret"] != "SECRET" || body["totpDigits"] != float64(8) || body["totpPeriod"] != float64(60) || body["bypassIntranet"] != true || body["authRedirect"] != "/dashboard" {
+		t.Errorf("totp/policy fields = %v", body)
+	}
+	if body["accessKey"] != "" {
+		t.Errorf("accessKey should be cleared with http auth: %#v", body["accessKey"])
+	}
+	rh, _ := body["requestHeaders"].(map[string]any)
+	if rh["X-Test"] != "1" {
+		t.Errorf("requestHeaders = %v", body["requestHeaders"])
+	}
+}
+
+func TestCertDelete(t *testing.T) {
+	env := newTestEnv(t)
+	env.app.setToken("tok")
+	env.up.jsonOK("POST", "/auth/cert/delete", nil, "删除证书成功")
+
+	rec, out := doReq(t, env.app, http.MethodPost, "/cert/delete", map[string]any{"certId": 5})
+	requireStatus(t, rec, 200)
+	if !strings.Contains(fmt.Sprint(out["message"]), "删除证书成功") {
+		t.Errorf("message = %v", out["message"])
+	}
+	if c := env.up.callsTo("POST", "/auth/cert/delete"); len(c) != 1 || c[0].Body["certId"] != float64(5) {
+		t.Errorf("upstream delete call = %+v", c)
+	}
+	rec, _ = doReq(t, env.app, http.MethodPost, "/cert/delete", map[string]any{})
+	requireStatus(t, rec, 400)
+}
+
+func TestWindowControls(t *testing.T) {
+	var minimised, closed int
+	maximised := false
+	env := newTestEnv(t,
+		WithWindowMinimise(func() { minimised++ }),
+		WithWindowToggleMaximise(func() bool { maximised = !maximised; return maximised }),
+		WithWindowClose(func() { closed++ }),
+		WithWindowState(func() bool { return maximised }),
+	)
+
+	rec, out := doReq(t, env.app, http.MethodGet, "/window/state", nil)
+	requireStatus(t, rec, 200)
+	if out["maximised"] != false {
+		t.Errorf("initial state = %v", out)
+	}
+
+	rec, _ = doReq(t, env.app, http.MethodPost, "/window/minimise", nil)
+	requireStatus(t, rec, 200)
+	if minimised != 1 {
+		t.Errorf("minimise calls = %d, want 1", minimised)
+	}
+
+	rec, out = doReq(t, env.app, http.MethodPost, "/window/toggle_maximise", nil)
+	requireStatus(t, rec, 200)
+	if out["maximised"] != true {
+		t.Errorf("toggle resp = %v", out)
+	}
+	rec, out = doReq(t, env.app, http.MethodGet, "/window/state", nil)
+	requireStatus(t, rec, 200)
+	if out["maximised"] != true {
+		t.Errorf("state after toggle = %v", out)
+	}
+
+	rec, out = doReq(t, env.app, http.MethodPost, "/window/close", nil)
+	requireStatus(t, rec, 200)
+	if closed != 1 || out["hidden"] != true {
+		t.Errorf("close = %d, resp = %v", closed, out)
+	}
+
+	// Without callbacks the endpoints still answer safely (used by tests/mock).
+	plain := newTestEnv(t)
+	rec, out = doReq(t, plain.app, http.MethodPost, "/window/toggle_maximise", nil)
+	requireStatus(t, rec, 200)
+	if out["maximised"] != false {
+		t.Errorf("plain toggle = %v", out)
 	}
 }

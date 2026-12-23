@@ -525,6 +525,148 @@ func (m *Manager) EnsureLatest(ctx context.Context, apiBase, token, userAgent st
 	return ClientInfo{Version: rel.Version, Path: target, Size: binSize, SHA256: binSum, Updated: true}, nil
 }
 
+// updateInfo is the subset of /public/checkUpdate used by the frpc version
+// manager and the "release info" endpoint.
+type updateInfo struct {
+	CurrentVersion string
+	LatestVersion  string
+	HasUpdate      bool
+	DownloadURL    string
+	FileName       string
+	FileSize       int64
+	Message        string
+}
+
+// CheckUpdate queries the official /public/checkUpdate endpoint for the
+// MEFrp-Core client.
+func (m *Manager) CheckUpdate(ctx context.Context, apiBase, token, userAgent, currentVersion string) (updateInfo, error) {
+	currentVersion = strings.TrimSpace(currentVersion)
+	if currentVersion == "" {
+		currentVersion = "0.0.0"
+	}
+	if strings.TrimSpace(apiBase) == "" {
+		return updateInfo{}, errors.New("未配置 ME Frp API 地址")
+	}
+	body, err := json.Marshal(map[string]any{
+		"productId":      clientProductID,
+		"currentVersion": currentVersion,
+		"system":         runtime.GOOS,
+		"arch":           runtime.GOARCH,
+	})
+	if err != nil {
+		return updateInfo{}, err
+	}
+	endpoint := strings.TrimRight(apiBase, "/") + "/public/checkUpdate"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return updateInfo{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return updateInfo{}, fmt.Errorf("检查客户端更新失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return updateInfo{}, fmt.Errorf("读取更新信息失败: %w", err)
+	}
+	var env struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			CurrentVersion string `json:"currentVersion"`
+			LatestVersion  string `json:"latestVersion"`
+			HasUpdate      bool   `json:"hasUpdate"`
+			DownloadURL    string `json:"downloadUrl"`
+			FileName       string `json:"fileName"`
+			FileSize       int64  `json:"fileSize"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return updateInfo{}, fmt.Errorf("解析更新信息失败: HTTP %d %s", resp.StatusCode, shortText(raw))
+	}
+	if resp.StatusCode != http.StatusOK || env.Code != 200 {
+		return updateInfo{}, fmt.Errorf("检查客户端更新失败: %s", defaultIfEmpty(env.Message, fmt.Sprintf("HTTP %d code=%d", resp.StatusCode, env.Code)))
+	}
+	return updateInfo{
+		CurrentVersion: env.Data.CurrentVersion,
+		LatestVersion:  env.Data.LatestVersion,
+		HasUpdate:      env.Data.HasUpdate,
+		DownloadURL:    env.Data.DownloadURL,
+		FileName:       env.Data.FileName,
+		FileSize:       env.Data.FileSize,
+		Message:        env.Message,
+	}, nil
+}
+
+// EnsureVersion installs a specific MEFrp-Core build ("0.72.0" or a full
+// build id such as "0.72.0_20261208_3feb6cd1"). Empty or "latest" delegates
+// to EnsureLatest.
+func (m *Manager) EnsureVersion(ctx context.Context, apiBase, token, userAgent, version string) (ClientInfo, error) {
+	version = strings.TrimSpace(version)
+	if version == "" || strings.EqualFold(version, "latest") {
+		return m.EnsureLatest(ctx, apiBase, token, userAgent)
+	}
+	if err := os.MkdirAll(m.mefrpcDir, 0o755); err != nil {
+		return ClientInfo{}, err
+	}
+	if strings.TrimSpace(apiBase) == "" {
+		return ClientInfo{}, errors.New("未配置 ME Frp API 地址")
+	}
+	rel := releaseInfo{Version: version}
+	// When the requested version matches the latest release, checkUpdate gives
+	// us the exact build id, download URL and expected file size.
+	if info, err := m.CheckUpdate(ctx, apiBase, token, userAgent, version); err == nil && info.LatestVersion != "" {
+		latest := info.LatestVersion
+		if latest == version || strings.HasPrefix(latest, version+"_") || strings.HasPrefix(version, latest+"_") {
+			if info.DownloadURL != "" {
+				rel.Version = latest
+				rel.DownloadURL = info.DownloadURL
+				rel.FileName = info.FileName
+				rel.Size = info.FileSize
+			}
+		}
+	}
+	if rel.DownloadURL == "" {
+		q := url.Values{}
+		q.Set("productId", clientProductID)
+		q.Set("system", runtime.GOOS)
+		q.Set("arch", runtime.GOARCH)
+		q.Set("version", version)
+		rel.DownloadURL = strings.TrimRight(apiBase, "/") + "/public/downloads/file?" + q.Encode()
+	}
+
+	target := m.MefrpcPath()
+	meta := m.readMeta()
+	if st, err := os.Stat(target); err == nil && !st.IsDir() && st.Size() > 0 &&
+		meta.Version != "" && meta.Version == rel.Version {
+		return ClientInfo{Version: meta.Version, Path: target, Size: st.Size(), SHA256: meta.SHA256, Updated: false}, nil
+	}
+	binSize, binSum, archiveSum, err := m.downloadRelease(ctx, rel, target, userAgent)
+	if err != nil {
+		return ClientInfo{}, err
+	}
+	newMeta := clientMeta{
+		Version:       rel.Version,
+		ArchiveSHA256: archiveSum,
+		SHA256:        binSum,
+		Size:          binSize,
+		Source:        rel.DownloadURL,
+		Updated:       time.Now().Format(time.RFC3339),
+	}
+	if b, err := json.MarshalIndent(newMeta, "", "  "); err == nil {
+		_ = os.WriteFile(m.metaPath(), b, 0o600)
+	}
+	m.logf("[系统] mefrpc 客户端已切换到 %s（%d 字节, sha256=%s）", rel.Version, binSize, shortHash(binSum))
+	return ClientInfo{Version: rel.Version, Path: target, Size: binSize, SHA256: binSum, Updated: true}, nil
+}
+
 // resolveRelease asks the official API for the download path of the newest
 // MEFrp-Core build for this OS/architecture.
 func (m *Manager) resolveRelease(ctx context.Context, apiBase, token, userAgent string) (releaseInfo, error) {
@@ -630,6 +772,20 @@ func (m *Manager) downloadRelease(ctx context.Context, rel releaseInfo, target, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		msg := ""
+		if b, err := io.ReadAll(io.LimitReader(resp.Body, 2048)); err == nil {
+			var env struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(b, &env) == nil && strings.TrimSpace(env.Message) != "" {
+				msg = env.Message
+			} else {
+				msg = shortText(b)
+			}
+		}
+		if msg != "" {
+			return 0, "", "", fmt.Errorf("下载 mefrpc 客户端失败: HTTP %d %s", resp.StatusCode, msg)
+		}
 		return 0, "", "", fmt.Errorf("下载 mefrpc 客户端失败: HTTP %d", resp.StatusCode)
 	}
 

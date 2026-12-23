@@ -73,6 +73,9 @@ type Client struct {
 	Token     string
 	UserAgent string
 	HTTP      *http.Client
+	// Headers carries optional extra request headers (e.g. Origin/Referer for
+	// the passkey endpoints that require a trusted browser origin).
+	Headers http.Header
 }
 
 // New creates a client with sane timeouts.
@@ -151,6 +154,14 @@ func (c *Client) doOnce(ctx context.Context, method, path string, payload []byte
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	for k, vs := range c.Headers {
+		if strings.EqualFold(k, "Authorization") {
+			continue
+		}
+		for _, v := range vs {
+			req.Header.Set(k, v)
+		}
+	}
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
@@ -174,7 +185,14 @@ func (c *Client) doOnce(ctx context.Context, method, path string, payload []byte
 		}
 	}
 	if httpResp.StatusCode == http.StatusUnauthorized {
-		return nil, &Error{Kind: KindUnauthorized, Status: 401, Message: "登录已过期，请重新登录"}
+		// Some public endpoints (e.g. /public/accessAuth/redeem) answer HTTP 401
+		// with a specific business message; keep it when the body is JSON.
+		msg := "登录已过期，请重新登录"
+		var env Response
+		if json.Unmarshal(trimmed, &env) == nil && strings.TrimSpace(env.Message) != "" {
+			msg = env.Message
+		}
+		return nil, &Error{Kind: KindUnauthorized, Status: 401, Code: 401, Message: msg}
 	}
 	if httpResp.StatusCode == http.StatusTooManyRequests {
 		return nil, &Error{Kind: KindRateLimit, Status: 429, Message: "请求过于频繁，请稍后再试"}

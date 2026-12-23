@@ -4,9 +4,9 @@ project:
   name: mefrp-gr-client
   product_name: MeFrp-GR-Client
   identifier: top.guoran.mefrp-gr-client
-  version: 2.0.0
+  version: 2.1.0
   company: Guoran_11
-  description: ME Frp 5.0 原生桌面客户端
+  description: MeFrp-GR-Client v2.1.0
   binary_name: MeFrp-GR-Client
   icon: build/appicon.png
 frontend:
